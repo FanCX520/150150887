@@ -1,0 +1,6 @@
+{
+  "name": "APK 云端查毒流水线工坊",
+  "description": "面向 900MB+ Android 游戏 APK 的 GitHub Actions 自动拉取 Google Drive 并调用 Windows Defender、ClamAV 与 VirusTotal 联合查毒的配置生成器与审计报告台。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
