@@ -1,0 +1,100 @@
+# ==============================================================================
+# APK Cloud Antivirus Audit
+# 专为 900MB+ Android APK 设计的 GitHub Actions 云端自动查毒流水线
+# 保存路径: .github/workflows/apk-virus-scan.yml
+# ==============================================================================
+name: 'APK Cloud Antivirus Audit'
+
+on:
+  workflow_dispatch:
+    inputs:
+      drive_file_id:
+        description: 'Google Drive 文件 ID（已预填你的 APK，新版本可直接替换）'
+        required: true
+        default: '1SKtTVMDiv8wmmbS--hu0N0zd5pUoiXQs'
+      apk_name:
+        description: 'APK 显示文件名'
+        required: true
+        default: 'my-game-release.apk'
+      version_label:
+        description: '游戏版本号（将写入查毒报告标题）'
+        required: false
+        default: 'v1.0.0'
+      enable_virustotal:
+        description: '启用 VirusTotal 70+ 引擎检测（需在仓库 Secrets 配置 VT_API_KEY）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 任务 1: Microsoft Windows Defender 全量查杀（原始 APK + 解包全文件）
+  # ---------------------------------------------------------------------------
+  defender_scan:
+    name: 'Windows Defender 查毒'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: '配置 Python 与 gdown 云盘拉取工具'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: '安装 gdown'
+        shell: pwsh
+        run: pip install --quiet --upgrade gdown
+
+      - name: '从 Google Drive 拉取 APK 并校验文件头'
+        shell: pwsh
+        env:
+          DRIVE_FILE_ID: ${{ inputs.drive_file_id }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\scan\unpacked" | Out-Null
+          $apkPath = "$env:RUNNER_TEMP\scan\target.apk"
+          gdown --id "$env:DRIVE_FILE_ID" --fuzzy -O "$apkPath"
+          if (-not (Test-Path $apkPath)) { throw "Google Drive 下载失败，请检查分享权限是否为「知道链接的任何人可查看」" }
+          $size = (Get-Item $apkPath).Length
+          Write-Host "已下载 APK 大小: $([Math]::Round($size / 1MB, 2)) MB"
+          if ($size -lt 1048576) { throw "下载文件小于 1MB，可能误下载了 Google Drive 权限提示网页，请确认公开链接设置。" }
+          $header = [System.IO.File]::ReadAllBytes($apkPath)[0..1]
+          if ($header[0] -ne 0x50 -or $header[1] -ne 0x4B) { throw "文件魔数不是合法 APK/ZIP（非 PK 开头），请检查云盘文件链接。" }
+
+      - name: '解包 APK 以便 Defender 深度检测内部 dex/so'
+        shell: pwsh
+        run: |
+          python -c "import os, zipfile; apk=os.path.join(os.environ['RUNNER_TEMP'],'scan','target.apk'); out=os.path.join(os.environ['RUNNER_TEMP'],'scan','unpacked'); z=zipfile.ZipFile(apk); z.extractall(out); print('Extracted entries:', len(z.namelist()))"
+
+      - name: '更新 Microsoft Defender 病毒库并执行全盘扫描'
+        shell: pwsh
+        run: |
+          $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+          $start = Get-Date
+          Write-Host "正在更新 Defender 病毒特征库..."
+          & $mp -SignatureUpdate | Out-Host
+
+          $statusObj = Get-MpComputerStatus
+          $engineVer = if ($statusObj.AMEngineVersion) { $statusObj.AMEngineVersion } else { "Windows Defender Built-in" }
+          $sigVer = if ($statusObj.AntivirusSignatureVersion) { $statusObj.AntivirusSignatureVersion } else { "Latest" }
+
+          $scanDir = "$env:RUNNER_TEMP\scan"
+          Write-Host "开始扫描原始 APK 与全部解包文件..."
+          $output = & $mp -Scan -ScanType 3 -File $scanDir -DisableRemediation 2>&1 | Out-String
+          $exitCode = $LASTEXITCODE
+          $duration = [Math]::Round(((Get-Date) - $start).TotalSeconds, 1)
+          Write-Host $output
+
+          $threats = @()
+          foreach ($line in ($output -split "`n")) {
+            if ($line -match "Threat\s*:\s*(.+)") { $threats +=$Matches[1].Trim() }
+          }
+          $verdict = if ($exitCode -eq 0) { "CLEAN" } elseif ($exitCode -eq 2) { "THREAT_DETECTED" } else { "ERROR" }
+          $note = if ($verdict -eq "CLEAN") { "原始 APK 与全部解包文件均通过 Microsoft Defender 深度扫描，未发现威胁。" } elseif ($verdict -eq "THREAT_DETECTED") { "Defender 检测到潜在风险项，请核查 threats 详情。" } else { "扫描返回异常退出码: $exitCode" }
+
+          $result = [ordered]@{
+            enabled = $true
+            status = $verdict
+            engineVersion = $engineVer
+            signature
