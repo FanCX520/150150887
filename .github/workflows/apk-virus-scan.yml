@@ -1,6 +1,6 @@
 # ==============================================================================
 # APK Cloud Antivirus Audit
-# 专为 900MB+ Android APK 设计的 GitHub Actions 云端自动查毒流水线
+# 目标 APK: Kitanohokano-2.5-android.apk (2.5)
 # 保存路径: .github/workflows/apk-virus-scan.yml
 # ==============================================================================
 name: 'APK Cloud Antivirus Audit'
@@ -9,19 +9,19 @@ on:
   workflow_dispatch:
     inputs:
       drive_file_id:
-        description: 'Google Drive 文件 ID（已预填你的 APK，新版本可直接替换）'
+        description: 'Google Drive 文件 ID（已预填你的 APK）'
         required: true
         default: '1SKtTVMDiv8wmmbS--hu0N0zd5pUoiXQs'
       apk_name:
-        description: 'APK 显示文件名'
+        description: 'APK 文件名'
         required: true
         default: 'Kitanohokano-2.5-android.apk'
       version_label:
-        description: '游戏版本号（将写入查毒报告标题）'
+        description: '游戏版本号'
         required: false
-        default: 'v1.0.0'
+        default: '2.5'
       enable_virustotal:
-        description: '启用 VirusTotal 70+ 引擎检测（需在仓库 Secrets 配置 VT_API_KEY）'
+        description: '启用 VirusTotal 70+ 引擎检测（需配置 VT_API_KEY Secret）'
         type: boolean
         default: true
 
@@ -30,69 +30,65 @@ permissions:
   actions: read
 
 jobs:
-  # ---------------------------------------------------------------------------
-  # 任务 1: Microsoft Windows Defender 全量查杀（原始 APK + 解包全文件）
-  # ---------------------------------------------------------------------------
   defender_scan:
     name: 'Windows Defender 查毒'
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - name: '配置 Python 与 gdown 云盘拉取工具'
+      - name: '配置 Python 3.11'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
       - name: '安装 gdown'
         shell: pwsh
-        run: pip install --quiet --upgrade gdown
+        run: python -m pip install --quiet --upgrade gdown
 
-      - name: '从 Google Drive 拉取 APK 并校验文件头'
+      - name: '从 Google Drive 拉取 APK、校验文件头并解包'
         shell: pwsh
         env:
           DRIVE_FILE_ID: ${{ inputs.drive_file_id }}
         run: |
-          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\scan\unpacked" | Out-Null
-          $apkPath = "$env:RUNNER_TEMP\scan\target.apk"
-          gdown --id "$env:DRIVE_FILE_ID" --fuzzy -O "$apkPath"
-          if (-not (Test-Path $apkPath)) { throw "Google Drive 下载失败，请检查分享权限是否为「知道链接的任何人可查看」" }
-          $size = (Get-Item $apkPath).Length
-          Write-Host "已下载 APK 大小: $([Math]::Round($size / 1MB, 2)) MB"
-          if ($size -lt 1048576) { throw "下载文件小于 1MB，可能误下载了 Google Drive 权限提示网页，请确认公开链接设置。" }
-          $header = [System.IO.File]::ReadAllBytes($apkPath)[0..1]
-          if ($header[0] -ne 0x50 -or $header[1] -ne 0x4B) { throw "文件魔数不是合法 APK/ZIP（非 PK 开头），请检查云盘文件链接。" }
+          $scanRoot = Join-Path $env:RUNNER_TEMP "apkscan"
+          $unpackedDir = Join-Path $scanRoot "unpacked"
+          New-Item -ItemType Directory -Force -Path $unpackedDir | Out-Null
+          $apkPath = Join-Path $scanRoot "target.apk"
+          $driveUrl = "https://drive.google.com/uc?id=$($env:DRIVE_FILE_ID)"
+          python -m gdown --fuzzy "$driveUrl" -O "$apkPath"
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $apkPath)) {
+            throw "Google Drive 下载失败，请确认文件权限已设为「知道链接的任何人可查看」。"
+          }
+          python -c "import os, sys, zipfile; apk=sys.argv[1]; out=sys.argv[2]; sz=os.path.getsize(apk); print(f'Downloaded APK: {sz/1048576:.2f} MB'); assert sz > 1048576, 'File < 1MB (likely Google Drive permission HTML page)'; f=open(apk,'rb'); hdr=f.read(2); f.close(); assert hdr == b'PK', 'Not a valid APK/ZIP header'; z=zipfile.ZipFile(apk,'r'); z.extractall(out); print('Extracted entries:', len(z.namelist()))" "$apkPath" "$unpackedDir"
 
-      - name: '解包 APK 以便 Defender 深度检测内部 dex/so'
+      - name: '更新 Microsoft Defender 病毒库并执行全量扫描'
         shell: pwsh
         run: |
-          python -c "import os, zipfile; apk=os.path.join(os.environ['RUNNER_TEMP'],'scan','target.apk'); out=os.path.join(os.environ['RUNNER_TEMP'],'scan','unpacked'); z=zipfile.ZipFile(apk); z.extractall(out); print('Extracted entries:', len(z.namelist()))"
-
-      - name: '更新 Microsoft Defender 病毒库并执行全盘扫描'
-        shell: pwsh
-        run: |
-          $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+          $ErrorActionPreference = "Continue"
+          $platformMp = Get-ChildItem -Path "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          $mp = if ($platformMp) { $platformMp.FullName } else { "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" }
+          Write-Host "使用 MpCmdRun: $mp"
           $start = Get-Date
-          Write-Host "正在更新 Defender 病毒特征库..."
-          & $mp -SignatureUpdate | Out-Host
-
-          $statusObj = Get-MpComputerStatus
-          $engineVer = if ($statusObj.AMEngineVersion) { $statusObj.AMEngineVersion } else { "Windows Defender Built-in" }
-          $sigVer = if ($statusObj.AntivirusSignatureVersion) { $statusObj.AntivirusSignatureVersion } else { "Latest" }
-
-          $scanDir = "$env:RUNNER_TEMP\scan"
-          Write-Host "开始扫描原始 APK 与全部解包文件..."
+          try { & $mp -SignatureUpdate 2>&1 | Out-Host } catch { Write-Host "跳过特征库在线更新，使用内置特征库" }
+          $engineVer = "Windows Defender"
+          $sigVer = "Latest"
+          try {
+            $statusObj = Get-MpComputerStatus -ErrorAction Stop
+            if ($statusObj.AMEngineVersion) { $engineVer = $statusObj.AMEngineVersion }
+            if ($statusObj.AntivirusSignatureVersion) { $sigVer = $statusObj.AntivirusSignatureVersion }
+          } catch {}
+          $scanDir = Join-Path $env:RUNNER_TEMP "apkscan"
+          Write-Host "开始扫描原始 APK 与全部解包文件: $scanDir"
+          $LASTEXITCODE = 0
           $output = & $mp -Scan -ScanType 3 -File $scanDir -DisableRemediation 2>&1 | Out-String
           $exitCode = $LASTEXITCODE
           $duration = [Math]::Round(((Get-Date) - $start).TotalSeconds, 1)
           Write-Host $output
-
           $threats = @()
           foreach ($line in ($output -split "`n")) {
             if ($line -match "Threat\s*:\s*(.+)") { $threats += $Matches[1].Trim() }
           }
           $verdict = if ($exitCode -eq 0) { "CLEAN" } elseif ($exitCode -eq 2) { "THREAT_DETECTED" } else { "ERROR" }
-          $note = if ($verdict -eq "CLEAN") { "原始 APK 与全部解包文件均通过 Microsoft Defender 深度扫描，未发现威胁。" } elseif ($verdict -eq "THREAT_DETECTED") { "Defender 检测到潜在风险项，请核查 threats 详情。" } else { "扫描返回异常退出码: $exitCode" }
-
+          $note = if ($verdict -eq "CLEAN") { "原始 APK 与全部解包文件均通过 Microsoft Defender 深度扫描，未发现威胁。" } elseif ($verdict -eq "THREAT_DETECTED") { "Defender 检测到潜在风险项，请核查 threats 详情。" } else { "Defender 扫描退出码: $exitCode" }
           $result = [ordered]@{
             enabled = $true
             status = $verdict
@@ -103,6 +99,7 @@ jobs:
             note = $note
           }
           $result | ConvertTo-Json -Depth 5 | Set-Content -Path "defender-result.json" -Encoding UTF8
+          exit 0
 
       - name: '上传 Defender 扫描中间结果'
         uses: actions/upload-artifact@v4
@@ -111,9 +108,6 @@ jobs:
           path: defender-result.json
           retention-days: 1
 
-  # ---------------------------------------------------------------------------
-  # 任务 2: Linux 侧校验（哈希 + APK 签名权限审计 + ClamAV 大文件扫描 + VirusTotal）
-  # ---------------------------------------------------------------------------
   linux_scan:
     name: 'ClamAV + VirusTotal + APK 审计'
     runs-on: ubuntu-latest
@@ -126,9 +120,9 @@ jobs:
 
       - name: '安装依赖工具（gdown / requests / ClamAV）'
         run: |
-          pip install --quiet --upgrade gdown requests
+          python3 -m pip install --quiet --upgrade gdown requests
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clamav clamav-daemon
+          sudo apt-get install -y -qq clamav
           sudo systemctl stop clamav-freshclam || true
           sudo freshclam || true
 
@@ -137,7 +131,7 @@ jobs:
           DRIVE_FILE_ID: ${{ inputs.drive_file_id }}
         run: |
           mkdir -p /tmp/apkscan/unpacked
-          gdown --id "$DRIVE_FILE_ID" --fuzzy -O /tmp/apkscan/target.apk
+          python3 -m gdown --fuzzy "https://drive.google.com/uc?id=${DRIVE_FILE_ID}" -O /tmp/apkscan/target.apk
           python3 - << 'PYEOF'
           import hashlib, json, os, zipfile, sys
           apk = "/tmp/apkscan/target.apk"
@@ -159,8 +153,10 @@ jobs:
           with zipfile.ZipFile(apk, "r") as z:
               names = z.namelist()
               for n in names:
-                  if n.endswith(".dex"): dex_count += 1
-                  if n.startswith("lib/") and n.endswith(".so"): so_count += 1
+                  if n.endswith(".dex"):
+                      dex_count += 1
+                  if n.startswith("lib/") and n.endswith(".so"):
+                      so_count += 1
               z.extractall("/tmp/apkscan/unpacked")
           meta = {
               "sizeBytes": size,
@@ -169,8 +165,9 @@ jobs:
               "dexCount": dex_count,
               "soCount": so_count,
               "totalEntries": len(names),
+              "codeBundleBytes": 0,
           }
-          with open("/tmp/apkscan/meta.json", "w") as out:
+          with open("/tmp/apkscan/meta.json", "w", encoding="utf-8") as out:
               json.dump(meta, out, indent=2)
           print("APK 校验通过:", json.dumps(meta))
           PYEOF
@@ -200,17 +197,20 @@ jobs:
                   info["packageName"], info["androidVersionCode"], info["androidVersionName"] = m.group(1), m.group(2), m.group(3)
               ms = re.search(r"sdkVersion:'([^']+)'", txt)
               ts = re.search(r"targetSdkVersion:'([^']+)'", txt)
-              if ms: info["minSdk"] = ms.group(1)
-              if ts: info["targetSdk"] = ts.group(1)
-              perms = sorted(set(re.findall(r"uses-permission: name='([^']+)'", txt)))
-              info["permissions"] = perms
+              if ms:
+                  info["minSdk"] = ms.group(1)
+              if ts:
+                  info["targetSdk"] = ts.group(1)
+              info["permissions"] = sorted(set(re.findall(r"uses-permission: name='([^']+)'", txt)))
           cert = subprocess.run(["keytool", "-printcert", "-jarfile", apk], capture_output=True, text=True)
           if cert.returncode == 0:
               mo = re.search(r"Owner:\s*(.+)", cert.stdout)
               m256 = re.search(r"SHA256:\s*([0-9A-Fa-f:]+)", cert.stdout)
-              if mo: info["certOwner"] = mo.group(1).strip()
-              if m256: info["certSha256"] = m256.group(1).strip()
-          with open("/tmp/apkscan/audit.json", "w") as out:
+              if mo:
+                  info["certOwner"] = mo.group(1).strip()
+              if m256:
+                  info["certSha256"] = m256.group(1).strip()
+          with open("/tmp/apkscan/audit.json", "w", encoding="utf-8") as out:
               json.dump(info, out, indent=2, ensure_ascii=False)
           print("APK 审计完成:", info["packageName"], "权限数:", len(info["permissions"]))
           PYEOF
@@ -253,7 +253,7 @@ jobs:
               "threats": threats,
               "note": note,
           }
-          with open("/tmp/apkscan/clamav.json", "w") as f:
+          with open("/tmp/apkscan/clamav.json", "w", encoding="utf-8") as f:
               json.dump(res, f, indent=2, ensure_ascii=False)
           PYEOF
 
@@ -266,7 +266,7 @@ jobs:
           python3 - << 'PYEOF'
           import hashlib, json, os, time, zipfile, requests
           apk = "/tmp/apkscan/target.apk"
-          with open("/tmp/apkscan/meta.json") as f:
+          with open("/tmp/apkscan/meta.json", encoding="utf-8") as f:
               meta = json.load(f)
           api_key = os.environ.get("VT_API_KEY", "").strip()
           enabled_flag = os.environ.get("ENABLE_VT", "true").lower() == "true"
@@ -320,7 +320,6 @@ jobs:
                           return parse_stats(attr.get("stats", {}), label, sha, sz, "云端即时上传并完成 70+ 引擎检测")
               return {"target": label, "sha256": sha, "sizeBytes": sz, "status": "SKIPPED", "malicious": 0, "suspicious": 0, "harmless": 0, "undetected": 0, "permalink": f"https://www.virustotal.com/gui/file/{sha}", "note": "已提交分析，请点击链接查看最终结果"}
 
-          # 提取核心可执行代码（classes*.dex + AndroidManifest.xml + lib/**/*.so）
           bundle_path = "/tmp/apkscan/apk-code-core.zip"
           extracted_bins = []
           with zipfile.ZipFile(apk, "r") as zin, zipfile.ZipFile(bundle_path, "w", zipfile.ZIP_DEFLATED) as zout:
@@ -332,7 +331,7 @@ jobs:
                       if n.endswith(".dex") or n.endswith(".so"):
                           extracted_bins.append((n, os.path.join("/tmp/apkscan/unpacked", n), item.file_size))
           meta["codeBundleBytes"] = os.path.getsize(bundle_path)
-          with open("/tmp/apkscan/meta.json", "w") as f:
+          with open("/tmp/apkscan/meta.json", "w", encoding="utf-8") as f:
               json.dump(meta, f, indent=2)
 
           if not enabled_flag or not api_key:
@@ -346,11 +345,9 @@ jobs:
           else:
               items = []
               try:
-                  # 1. 先按整包 SHA-256 查询 VirusTotal 已有记录（无需上传 900MB）
                   r_full = requests.get(f"https://www.virustotal.com/api/v3/files/{meta['sha256']}", headers=headers, timeout=30)
                   if r_full.status_code == 200:
                       items.append(parse_stats(r_full.json()["data"]["attributes"]["last_analysis_stats"], "完整 APK（SHA-256 哈希查询）", meta["sha256"], meta["sizeBytes"], "命中已有记录"))
-                  # 2. 按所选策略上传可执行核心代码
                   if mode == "bundle":
                       items.append(vt_check_or_upload(bundle_path, "APK 核心代码审计包（全部 dex + so + Manifest）"))
                   else:
@@ -369,7 +366,7 @@ jobs:
                   }
               except Exception as exc:
                   vt_res = {"enabled": True, "status": "ERROR", "mode": mode, "items": items, "note": f"VirusTotal API 调用异常: {exc}"}
-          with open("/tmp/apkscan/virustotal.json", "w") as f:
+          with open("/tmp/apkscan/virustotal.json", "w", encoding="utf-8") as f:
               json.dump(vt_res, f, indent=2, ensure_ascii=False)
           PYEOF
 
@@ -378,14 +375,14 @@ jobs:
           python3 - << 'PYEOF'
           import json, os
           def load(p, default):
-              return json.load(open(p)) if os.path.exists(p) else default
+              return json.load(open(p, encoding="utf-8")) if os.path.exists(p) else default
           payload = {
               "meta": load("/tmp/apkscan/meta.json", {}),
               "audit": load("/tmp/apkscan/audit.json", {}),
               "clamav": load("/tmp/apkscan/clamav.json", {"enabled": False, "status": "SKIPPED", "engineVersion": "-", "scannedFiles": 0, "durationSec": 0, "threats": []}),
               "virustotal": load("/tmp/apkscan/virustotal.json", {"enabled": False, "status": "SKIPPED", "mode": "bundle", "items": []}),
           }
-          with open("linux-result.json", "w") as f:
+          with open("linux-result.json", "w", encoding="utf-8") as f:
               json.dump(payload, f, indent=2, ensure_ascii=False)
           PYEOF
 
@@ -396,9 +393,6 @@ jobs:
           path: linux-result.json
           retention-days: 1
 
-  # ---------------------------------------------------------------------------
-  # 任务 3: 合并全部引擎结果并发布报告（Actions 摘要 + HTML 附件 + 仓库公示）
-  # ---------------------------------------------------------------------------
   publish_report:
     name: '生成并发布权威查毒报告'
     runs-on: ubuntu-latest
@@ -409,6 +403,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: '下载各引擎扫描中间产物'
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           path: raw-results
@@ -428,18 +423,18 @@ jobs:
           def load_json(path, fallback):
               return json.load(open(path, encoding="utf-8-sig")) if os.path.exists(path) else fallback
 
-          defender = load_json("raw-results/defender-result/defender-result.json", {"enabled": False, "status": "SKIPPED", "engineVersion": "-", "signatureVersion": "-", "durationSec": 0, "threats": [], "note": "未启用"})
+          defender = load_json("raw-results/defender-result/defender-result.json", {"enabled": False, "status": "SKIPPED", "engineVersion": "-", "signatureVersion": "-", "durationSec": 0, "threats": [], "note": "未获取到结果或未启用"})
           linux = load_json("raw-results/linux-result/linux-result.json", {})
           meta = linux.get("meta", {})
           audit = linux.get("audit", {})
-          clamav = linux.get("clamav", {"enabled": False, "status": "SKIPPED", "engineVersion": "-", "scannedFiles": 0, "durationSec": 0, "threats": [], "note": "未启用"})
-          vt = linux.get("virustotal", {"enabled": False, "status": "SKIPPED", "mode": "bundle", "items": [], "note": "未启用"})
+          clamav = linux.get("clamav", {"enabled": False, "status": "SKIPPED", "engineVersion": "-", "scannedFiles": 0, "durationSec": 0, "threats": [], "note": "未获取到结果或未启用"})
+          vt = linux.get("virustotal", {"enabled": False, "status": "SKIPPED", "mode": "bundle", "items": [], "note": "未获取到结果或未启用"})
 
           statuses = [x["status"] for x in (defender, clamav, vt) if x.get("enabled")]
           if "THREAT_DETECTED" in statuses:
               overall = "THREAT_DETECTED"
               overall_zh = "发现风险项，请勿分发"
-          elif "ERROR" in statuses or "SKIPPED" in statuses:
+          elif not statuses or "ERROR" in statuses or "SKIPPED" in statuses:
               overall = "PARTIAL_WARNING"
               overall_zh = "已完成扫描（部分引擎跳过或需关注）"
           else:
@@ -487,43 +482,49 @@ jobs:
           for it in vt.get("items", []):
               total_eng = it["malicious"] + it["suspicious"] + it["harmless"] + it["undetected"]
               vt_rows.append(f"| {it['target']} | {it['malicious']} / {total_eng} | [查看 VirusTotal 官方报告]({it['permalink']}) |")
-          vt_md = "\n".join(vt_rows) if vt_rows else f"| - | - | {vt.get('note', '未上传')} |"
+          if not vt_rows:
+              vt_rows.append(f"| - | - | {vt.get('note', '未上传')} |")
 
-          md = f"""# APK 云端多引擎安全查毒报告
-
-**最终结论**：{overall_zh}  
-**检测时间**：{now_utc}  
-**流水线溯源**：[GitHub Actions 原始运行日志]({report['workflowRunUrl']})
-
-## 1. APK 文件与完整性校验
-
-| 项目 | 数值 |
-| :--- | :--- |
-| 文件名 / 版本 | `{report['apk']['fileName']}` ({report['apk']['versionLabel']}) |
-| 文件体积 | {size_mb} MB ({report['apk']['sizeBytes']} Bytes) |
-| SHA-256（防篡改校验） | `{report['apk']['sha256']}` |
-| MD5 | `{report['apk']['md5']}` |
-| Android 包名 | `{report['apk']['packageName']}` (Target SDK {report['apk']['targetSdk']}) |
-| 签名证书 SHA-256 | `{report['apk']['certSha256']}` |
-| 代码结构 | {report['apk']['dexCount']} 个 DEX / {report['apk']['soCount']} 个原生 SO / 共 {report['apk']['totalEntries']} 项文件 |
-
-## 2. 权威杀毒引擎检测结果
-
-| 引擎 | 状态 | 版本 / 特征库 | 说明 |
-| :--- | :--- | :--- | :--- |
-| Microsoft Defender | **{defender['status']}** | {defender.get('engineVersion','-')} / {defender.get('signatureVersion','-')} | {defender.get('note','-')} |
-| ClamAV (Linux) | **{clamav['status']}** | {clamav.get('engineVersion','-')} | {clamav.get('note','-')} |
-| VirusTotal (70+ 引擎) | **{vt['status']}** | API v3 ({vt.get('mode','bundle')}) | {vt.get('note','-')} |
-
-### VirusTotal 详细检测链接
-
-| 检测目标 | 报毒数 / 总引擎数 | 官方复核链接 |
-| :--- | :--- | :--- |
-{vt_md}
-
-## 3. 声明权限列表（共 {len(report['apk']['permissions'])} 项）
-
-""" + ("\n".join([f"- `{p}`" for p in report["apk"]["permissions"]]) or "- 未检测到特殊声明权限")
+          apk_info = report["apk"]
+          perm_lines = [f"- `{p}`" for p in apk_info["permissions"]] or ["- 未检测到特殊声明权限"]
+          md_lines = [
+              "# APK 云端多引擎安全查毒报告",
+              "",
+              f"**最终结论**：{overall_zh}  ",
+              f"**检测时间**：{now_utc}  ",
+              f"**流水线溯源**：[GitHub Actions 原始运行日志]({report['workflowRunUrl']})",
+              "",
+              "## 1. APK 文件与完整性校验",
+              "",
+              "| 项目 | 数值 |",
+              "| :--- | :--- |",
+              f"| 文件名 / 版本 | `{apk_info['fileName']}` ({apk_info['versionLabel']}) |",
+              f"| 文件体积 | {size_mb} MB ({apk_info['sizeBytes']} Bytes) |",
+              f"| SHA-256（防篡改校验） | `{apk_info['sha256']}` |",
+              f"| MD5 | `{apk_info['md5']}` |",
+              f"| Android 包名 | `{apk_info['packageName']}` (Target SDK {apk_info['targetSdk']}) |",
+              f"| 签名证书 SHA-256 | `{apk_info['certSha256']}` |",
+              f"| 代码结构 | {apk_info['dexCount']} 个 DEX / {apk_info['soCount']} 个原生 SO / 共 {apk_info['totalEntries']} 项文件 |",
+              "",
+              "## 2. 权威杀毒引擎检测结果",
+              "",
+              "| 引擎 | 状态 | 版本 / 特征库 | 说明 |",
+              "| :--- | :--- | :--- | :--- |",
+              f"| Microsoft Defender | **{defender['status']}** | {defender.get('engineVersion','-')} / {defender.get('signatureVersion','-')} | {defender.get('note','-')} |",
+              f"| ClamAV (Linux) | **{clamav['status']}** | {clamav.get('engineVersion','-')} | {clamav.get('note','-')} |",
+              f"| VirusTotal (70+ 引擎) | **{vt['status']}** | API v3 ({vt.get('mode','bundle')}) | {vt.get('note','-')} |",
+              "",
+              "### VirusTotal 详细检测链接",
+              "",
+              "| 检测目标 | 报毒数 / 总引擎数 | 官方复核链接 |",
+              "| :--- | :--- | :--- |",
+              *vt_rows,
+              "",
+              f"## 3. 声明权限列表（共 {len(apk_info['permissions'])} 项）",
+              "",
+              *perm_lines,
+          ]
+          md = "\n".join(md_lines) + "\n"
 
           with open("dist-report/scan-report.md", "w", encoding="utf-8") as f:
               f.write(md)
@@ -532,9 +533,8 @@ jobs:
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as sf:
                   sf.write(md)
 
-          # 生成独立可分享 HTML 报告
           badge_color = "#15803d" if overall == "CLEAN" else ("#b91c1c" if overall == "THREAT_DETECTED" else "#b45309")
-          html_doc = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>APK 查毒报告 - {html.escape(report['apk']['fileName'])}</title><style>body{{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:24px;line-height:1.6}}.wrap{{max-width:860px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:28px}}h1{{margin:0 0 8px;font-size:22px}}.verdict{{display:inline-block;font-weight:700;color:{badge_color};margin:6px 0 18px}}table{{width:100%;border-collapse:collapse;margin:14px 0 24px;font-size:14px}}th,td{{border-bottom:1px solid #e2e8f0;padding:10px 8px;text-align:left;vertical-align:top}}code{{font-family:ui-monospace,SFMono-Regular,monospace;font-size:12px;word-break:break-all;background:#f1f5f9;padding:2px 5px;border-radius:4px}}</style></head><body><div class="wrap"><h1>APK 云端多引擎安全查毒报告</h1><div class="verdict">{html.escape(overall_zh)}</div><p style="color:#475569;font-size:13px">生成时间：{html.escape(now_utc)} · <a href="{html.escape(report['workflowRunUrl'])}">GitHub Actions 原始记录</a></p><h3>1. APK 完整性信息</h3><table><tr><th>文件名</th><td><code>{html.escape(report['apk']['fileName'])}</code> ({html.escape(report['apk']['versionLabel'])})</td></tr><tr><th>体积</th><td>{size_mb} MB</td></tr><tr><th>SHA-256</th><td><code>{html.escape(report['apk']['sha256'])}</code></td></tr><tr><th>包名</th><td><code>{html.escape(report['apk']['packageName'])}</code></td></tr><tr><th>签名指纹</th><td><code>{html.escape(report['apk']['certSha256'])}</code></td></tr></table><h3>2. 三方引擎结果</h3><table><tr><th>引擎</th><th>结论</th><th>详情</th></tr><tr><td>Microsoft Defender</td><td><b>{html.escape(defender['status'])}</b></td><td>{html.escape(defender.get('note','-'))}</td></tr><tr><td>ClamAV</td><td><b>{html.escape(clamav['status'])}</b></td><td>{html.escape(clamav.get('note','-'))}</td></tr><tr><td>VirusTotal</td><td><b>{html.escape(vt['status'])}</b></td><td>{html.escape(vt.get('note','-'))}</td></tr></table></div></body></html>"""
+          html_doc = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>APK 查毒报告 - {html.escape(apk_info['fileName'])}</title><style>body{{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:24px;line-height:1.6}}.wrap{{max-width:860px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:28px}}h1{{margin:0 0 8px;font-size:22px}}.verdict{{display:inline-block;font-weight:700;color:{badge_color};margin:6px 0 18px}}table{{width:100%;border-collapse:collapse;margin:14px 0 24px;font-size:14px}}th,td{{border-bottom:1px solid #e2e8f0;padding:10px 8px;text-align:left;vertical-align:top}}code{{font-family:ui-monospace,SFMono-Regular,monospace;font-size:12px;word-break:break-all;background:#f1f5f9;padding:2px 5px;border-radius:4px}}</style></head><body><div class="wrap"><h1>APK 云端多引擎安全查毒报告</h1><div class="verdict">{html.escape(overall_zh)}</div><p style="color:#475569;font-size:13px">生成时间：{html.escape(now_utc)} · <a href="{html.escape(report['workflowRunUrl'])}">GitHub Actions 原始记录</a></p><h3>1. APK 完整性信息</h3><table><tr><th>文件名</th><td><code>{html.escape(apk_info['fileName'])}</code> ({html.escape(apk_info['versionLabel'])})</td></tr><tr><th>体积</th><td>{size_mb} MB</td></tr><tr><th>SHA-256</th><td><code>{html.escape(apk_info['sha256'])}</code></td></tr><tr><th>包名</th><td><code>{html.escape(apk_info['packageName'])}</code></td></tr><tr><th>签名指纹</th><td><code>{html.escape(apk_info['certSha256'])}</code></td></tr></table><h3>2. 三方引擎结果</h3><table><tr><th>引擎</th><th>结论</th><th>详情</th></tr><tr><td>Microsoft Defender</td><td><b>{html.escape(defender['status'])}</b></td><td>{html.escape(defender.get('note','-'))}</td></tr><tr><td>ClamAV</td><td><b>{html.escape(clamav['status'])}</b></td><td>{html.escape(clamav.get('note','-'))}</td></tr><tr><td>VirusTotal</td><td><b>{html.escape(vt['status'])}</b></td><td>{html.escape(vt.get('note','-'))}</td></tr></table></div></body></html>"""
           with open("dist-report/scan-report.html", "w", encoding="utf-8") as f:
               f.write(html_doc)
 
@@ -558,8 +558,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add "reports/"
-          git diff --staged --quiet || git commit -m "chore(security): 更新 APK 查毒报告 (${{ inputs.version_label }})"
-          git push
+          if ! git diff --staged --quiet; then
+            git commit -m "chore(security): 更新 APK 查毒报告 (${{ inputs.version_label }})"
+            git pull --rebase || true
+            git push || echo "警告：自动推送被仓库权限拦截，可在 Settings -> Actions -> Workflow permissions 开启 Read and write permissions。"
+          fi
 
       - name: '存在威胁时标记流水线失败（报告已先发布）'
         run: |

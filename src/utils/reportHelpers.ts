@@ -17,7 +17,7 @@ export function formatBytes(bytes: number): string {
 export function buildPreviewReport(config: PipelineConfig): ScanReportData {
   const apkName = config.apkFileName.endsWith('.apk')
     ? config.apkFileName
-    : `${config.apkFileName || 'my-game-release'}.apk`;
+    : `${config.apkFileName || 'Kitanohokano-2.5-android'}.apk`;
 
   return {
     isPreview: true,
@@ -26,7 +26,7 @@ export function buildPreviewReport(config: PipelineConfig): ScanReportData {
     overallStatus: 'CLEAN',
     apk: {
       fileName: apkName,
-      versionLabel: config.versionLabel || 'v1.0.0',
+      versionLabel: config.versionLabel || '2.5',
       driveFileId: config.driveFileId || '1SKtTVMDiv8wmmbS--hu0N0zd5pUoiXQs',
       sizeBytes: 968452096, // ~923.6 MB
       sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
